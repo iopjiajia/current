@@ -1,0 +1,1253 @@
+# =============================================================================
+# 超导短带材临界电流 (Ic) 自动化测控与失超保护脚本（V4.2 Keithley 2002 + 费思 FTG 完整版·逐行小白注释）
+# =============================================================================
+
+# ===================== 第 0 部分：导入“工具箱”（模块） =====================
+import csv                       # 导入表格工具，把数据存成 CSV 文件（Excel/Origin 都能打开）
+import math                      # 导入数学工具：isfinite 查有效数，sqrt 开根号，log/exp 算对数指数
+import random                    # 导入随机数工具，仿真模式下用来模拟测量噪声
+import socket                    # 导入网络套接字工具（Python 自带），用于 LAN UDP 7000 连接费思 FTG 电源
+import time                      # 导入时间工具：sleep 暂停，perf_counter 高精度秒表
+from datetime import datetime    # 导入日期时间工具，用来给文件命名和记录校零时间
+
+try:                             # 尝试导入绘图库 matplotlib，缺库时不耽误主测控与存 CSV
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+
+try:                             # 试着运行下面代码，报错时不崩溃，跳到 except 处理
+    import pyvisa                # 尝试导入真实仪器通信库 pyvisa
+except ImportError:              # 如果电脑没装 pyvisa
+    pyvisa = None                # 记为“空”(None)，保证仿真模式照常运行
+
+
+# ===================== 第 1 部分：测试与保护参数配置 =====================
+SIMULATION_MODE = False          # 总开关：True=仿真模式（默认开启）；False=真机模式
+REAL_SYSTEM_VERIFIED = True      # 二级安全锁：去现场完成电源单机空载联调后，再改为 True 才允许跑真机
+
+# 故障仿真模式，可改为以下 8 种之一测试对应分支：
+# "Normal" / "Left_Fault" / "Right_Fault" / "Quench" /
+# "Noise"  / "NaN"        / "Communication_Error" / "Drift"
+SIM_FAULT_MODE = "Normal"        # 当前选定的仿真模式（引号里是字符串文字）
+
+# ---------- 绘图输出开关 ----------
+PLOT_UI_CURVE = True             # True=测试结束后自动保存高清实测 U-I 曲线图 (.png)
+SHOW_PLOT_WINDOW = True          # True=保存后同时弹出窗口预览；False=仅后台存图不弹窗
+
+# ---------- 真实仪器连接配置 ----------
+# 1) 费思 FTG 直流恒流源连接方式（4 选 1）：
+#    "LAN_UDP" (SCPI 手册默认 UDP 7000) | "LAN_TCP" (用户手册 TCP 7001) | "RS232" | "GPIB"
+PSU_CONN_MODE = "LAN_UDP"        # 推荐先用网线 LAN 连接，抗大电流干扰且不用装额外驱动
+FTG_IP = "192.168.0.123"         # 费思 FTG 默认 IP（以电源面板“系统 -> 通讯设定”显示为准）
+FTG_UDP_PORT = 7000              # 编程手册规定的默认 UDP 端口
+FTG_TCP_PORT = 7001              # 用户手册规定的默认 TCP 端口
+PSU_RS232_ADDR = "ASRL3::INSTR"  # 仅 PSU_CONN_MODE="RS232" 时使用（把 3 换成设备管理器 COM 号）
+PSU_RS232_BAUD = 9600            # 仅 RS232 时使用，须与电源面板“串口速率”一致
+PSU_GPIB_ADDR = "GPIB0::5::INSTR"  # 仅选配 GPIB 卡且 PSU_CONN_MODE="GPIB" 时使用（出厂默认地址 5）
+FTG_CMF_TIMEOUT_S = 5            # 电源通讯超时保护 (秒，整数)：电脑死机或断线超过 5 秒电源自动断电；设 0 关闭
+FTG_CURRENT_QUERY_CMD = "MEASure:CURRent?"  # 电源内置电流回读指令（若需更快可改 "FETCh:CURRent?" 并调高面板采样速率）
+
+# 2) 带材电压表（Keithley Model 2002，已实测通过）
+NVM_ADDR = "GPIB0::16::INSTR"    # 【已实测确认】Keithley Model 2002 八位半表 GPIB 地址 16
+K2002_RANGE_V = 0.2              # 2002 最低固定直流电压量程：0.2 V (200 mV)
+K2002_NPLC = 1                   # 积分时间 1 PLC（50 Hz 市电下为 20 ms，抗工频干扰）
+K2002_AZERO_TYPE = "NORMal"      # 自动校零模式：实测 Normal 单次约 56.6 ms，兼顾速度与零点稳定
+INSTRUMENT_OVF_LIMIT = 9.9e36    # Keithley 溢出/开路特征值 (+9.9E37) 拦截门槛（拦截 V/mV/uV 各单位）
+
+# 3) 电流回读来源与左右接头采集开关（仅真机模式生效；仿真模式始终模拟全 4 路）
+REAL_USE_PSU_INTERNAL_CURRENT = True   # True=直接用费思 FTG 内置 16 位电流回读；False=改用外置台式表读分流器
+DMM_ADDR = "GPIB0::10::INSTR"          # 仅 REAL_USE_PSU_INTERNAL_CURRENT=False 时启用（外置台式万用表地址）
+REAL_ENABLE_JOINT_MONITORING = False   # True=启用真实左右接头通道（需另接 DAQ/程控表）；False=两机联调期暂置 0.0 mV
+
+# ---------- 超导判据与保护阈值 ----------
+L2_CM = 6.0                      # 电压两极引线间距 L2 = 6.0 cm
+EC_UV_PER_CM = 1.0               # 临界电场判据 Ec = 1.0 uV/cm
+UC_UV = L2_CM * EC_UV_PER_CM     # 自动算出临界判据电压 Uc = 6.0 uV（* 是乘号）
+
+U_SOFT_PROTECT_UV = 30.0         # 软保护阈值：净电压达 30 uV 时先冻结升流复核
+CONSECUTIVE_LIMIT = 2            # 软保护确认次数：首次超标 + 立刻复读 1 次，共 2 次确认停机
+ALLOW_SOFT_RECOVERY = False      # 是否允许回落后继续升流（初次接真机带材测试强烈建议改为 False）
+U_RECOVERY_UV = 24.0             # 回差恢复阈值：必须跌破 24 uV 才算真正回落
+RECOVERY_COUNT = 3               # 恢复次数：需连续 3 次低于 24 uV 才解除冻结
+MAX_FREEZE_S = 1.5               # 最长冻结观察时间：超过 1.5 秒未稳定恢复则强制停机
+U_HARD_TRIP_UV = 100.0           # 紧急软件保护阈值：净电压达 100 uV 不复读，瞬间断电
+
+PSU_VOLTAGE_LIMIT_V = 2.0        # 恒流模式常规电压上限 (V)
+PSU_OVP_V = 2.5                  # 电源软件过压保护 OVP (V，写进 FTG 的 OUTPut:PROTect:VOLTage)
+PSU_OCP_A = 295.0                # 电源软件过流保护 OCP (A，写进 FTG 的 OUTPut:PROTect:CURRent，须 <= 电源额定电流)
+
+I_MAX_A = 290.0                  # 软件最高允许电流 (A，也会写进 FTG 的电流设定上限防误输)
+I_STEP_COARSE_A = 5.0            # 粗升流步长：低电流区每次加 5.0 A
+I_STEP_FINE_A = 2.0              # 细升流步长：临界区附近每次加 2.0 A（建议正式拟合时可改 0.5~1.0 A）
+I_FINE_START_A = 210.0           # 电流到 210 A 时切换细步长
+U_FINE_START_UV = 1.0            # 净电压提前到 1.0 uV 时也切换细步长
+
+STEP_INTERVAL_S = 0.5            # 每个电流台阶保持 0.5 秒后再升流
+STABLE_DELAY_S = 0.2             # 每次调流后跳过前 0.2 秒瞬态，后面才算稳态（真机需按电源响应实测调整）
+MONITOR_INTERVAL_S = 0.05        # 目标巡检最小周期 0.05 秒（若仪器读数本身超过 50 ms 则不再额外休眠）
+
+N_FIT_MIN_UV = 2.0               # 幂律 n 值拟合电压下限 (uV)，避开底部噪声
+N_FIT_MAX_UV = 30.0              # 幂律 n 值拟合电压上限 (uV)，软保护线以内
+
+U_LEFT_LIMIT_MV = 5.0            # 左接头电压上限 5.0 mV（仿真验证参数）
+U_RIGHT_LIMIT_MV = 5.0           # 右接头电压上限 5.0 mV（仿真验证参数）
+
+ZERO_CAL_SAMPLES = 30            # 零电流校零采样次数（针对 2002 实测 0.3 uV 噪声，30 点平均把随机误差压到 ~0.06 uV）
+U0_DRIFT_LIMIT_UV = 0.3          # 测前测后热电动势漂移允许上限 0.3 uV
+
+SHUNT_RESISTANCE_OHM = 75e-3 / 500.0  # 分流器电阻 = 75mV / 500A = 0.00015 Ω（仅外置分流器表模式用到）
+
+
+# ===================== 第 2 部分：公共安全检查、数据分析与绘图函数 =====================
+def validate_reading(value, name):                   # 定义数据校验函数：拦截 NaN、Inf 以及 Keithley 溢出码 +9.9E37
+    """检查测量数据是否为有效有限实数，拦截 NaN、Inf 及仪表量程溢出值 (9.9E37)。"""
+    if not math.isfinite(value):                     # 如果 value 不是正常有限数字（比如 nan 或 inf）
+        raise RuntimeError(f"{name}测量异常：{value}")  # raise 主动抛异常触发停机；f"..." 把变量填进文字
+    if abs(value) >= INSTRUMENT_OVF_LIMIT:           # 如果数值达到 9.9e36 以上（Keithley 开路/超量程专用特征值）
+        raise RuntimeError(f"{name}发生量程溢出或引线开路：{value:.3e}")  # 立刻拦截停机，防止天文数字污染零点或拟合
+    return value                                     # 数值正常则原样返回
+
+
+def calc_sample_std(values, mean_val):               # 定义样本标准差计算函数（不确定度分析用）
+    """计算样本标准差；不足 2 点时返回 0.0。"""
+    if len(values) < 2:                              # len() 数列表元素个数；少于 2 个无法算样本标准差
+        return 0.0                                   # 直接返回 0.0
+    variance = sum((x - mean_val) ** 2 for x in values) / (len(values) - 1)  # 计算方差：∑(x-均值)² / (n-1)
+    return math.sqrt(variance)                       # 开平方根得到标准差并返回
+
+
+def read_measurements(hw, u0_uv, fault_ctx):         # 定义读取全部 4 路仪器的函数；fault_ctx 是故障记录字典
+    """读取 4 路仪器通道，校验有效性，并随时登记当前读取的通道名。"""
+    fault_ctx["channel"] = "电流回读 (FTG/分流器)"     # 先登记正在读电流，万一下一行断线可定位故障源
+    i_meas = validate_reading(hw.read_current_from_shunt(), "电流")  # 读电流并校验
+
+    fault_ctx["channel"] = "带材电压 (Keithley 2002)"  # 登记正在读带材电压
+    u_raw = validate_reading(hw.read_tape_voltage_uv(), "带材电压")  # 读带材原始电压(uV)并校验
+
+    fault_ctx["channel"] = "左接头电压"               # 登记正在读左接头电压
+    u_left = validate_reading(hw.read_left_voltage_mv(), "左接头电压")  # 读左接头电压(mV)并校验
+
+    fault_ctx["channel"] = "右接头电压"               # 登记正在读右接头电压
+    u_right = validate_reading(hw.read_right_voltage_mv(), "右接头电压")  # 读右接头电压(mV)并校验
+
+    u_net = u_raw - u0_uv                            # 减去测前零电流本底，得到净电压 u_net
+    return i_meas, u_raw, u_net, u_left, u_right     # 打包返回 5 个数值
+
+
+def check_protection(i_meas, u_net, u_left, u_right):  # 定义紧急软件保护检查函数
+    """检查紧急保护条件；超限返回 (故障通道名, 原因)，正常返回 (None, None)。"""
+    if abs(u_net) >= U_HARD_TRIP_UV:                 # abs() 取绝对值；带材净压 >= 紧急保护阈值
+        return (                                     # 返回通道名与原因（括号允许拆行排版）
+            "带材电压 (紧急保护)",                     # 第 1 个返回值：故障通道
+            f"带材紧急软件保护触发 (|U|={abs(u_net):.2f} uV >= {U_HARD_TRIP_UV} uV)",  # :.2f 保留 2 位小数
+        )
+    if abs(u_left) >= U_LEFT_LIMIT_MV:               # 左接头电压 >= 5 mV
+        return (
+            "左接头电压",
+            f"左接头电压超限 (|U_left|={abs(u_left):.3f} mV >= {U_LEFT_LIMIT_MV} mV)",
+        )
+    if abs(u_right) >= U_RIGHT_LIMIT_MV:             # 右接头电压 >= 5 mV
+        return (
+            "右接头电压",
+            f"右接头电压超限 (|U_right|={abs(u_right):.3f} mV >= {U_RIGHT_LIMIT_MV} mV)",
+        )
+    if abs(i_meas) > I_MAX_A + 2.0:                  # 实测电流超过 280+2 A 容差上限
+        return (
+            "电流回读",
+            f"实测电流超限 (|I|={abs(i_meas):.2f} A > {I_MAX_A + 2.0} A)",
+        )
+    return None, None                                # 全部正常，返回两个空值
+
+
+def calibrate_zero(hw, fault_ctx, n_samples=ZERO_CAL_SAMPLES):  # 定义零电流校零函数：默认采 30 次求平均
+    """零电流本底校零：采集 n_samples 次取平均，并采用自适应间隔防止真机重复干等。"""
+    fault_ctx["channel"] = "零电流校零 (Keithley 2002)"  # 登记当前处于校零阶段
+    samples = []                                     # 建一个空列表装多次读数
+    for _ in range(n_samples):                       # 循环采集 n_samples 次（_ 表示用不到序号）
+        t_sample = time.perf_counter()               # 记下本次读数开始时刻
+        voltage = validate_reading(hw.read_tape_voltage_uv(), "零电流本底")  # 读一次电压并校验（拦截 NaN 和 9.9E37）
+        samples.append(voltage)                      # .append() 把数值追加进列表末尾
+        sleep_left = MONITOR_INTERVAL_S - (time.perf_counter() - t_sample)  # 扣除读数本身耗时，算出还需补睡几秒
+        if sleep_left > 0:                           # 仿真模式补睡 50 ms；真机 2002 读完已超 50 ms 则不额外干等
+            time.sleep(sleep_left)
+    t_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")  # 把此刻时间转成 "年-月-日 时:分:秒" 文字
+    return sum(samples) / len(samples), t_str        # 返回均值与校零时间文字
+
+
+def calculate_ic_linear(currents, voltages):         # 定义线性插值求 Ic 函数
+    """用稳态台阶平均值做线性插值估算临界电流 Ic。"""
+    for k in range(1, len(currents)):                # k 从 1 数到末尾，方便取相邻点 k-1 和 k
+        i1, i2 = currents[k - 1], currents[k]        # 取出相邻两台阶的平均电流
+        u1, u2 = voltages[k - 1], voltages[k]        # 取出相邻两台阶的平均净电压
+        if u1 < UC_UV <= u2 and i2 > i1:             # 如果刚好跨过 Uc 且电流递增
+            return i1 + ((UC_UV - u1) / (u2 - u1)) * (i2 - i1)  # 线性插值算出 Ic 并返回
+    return None                                      # 没跨过 Uc 则返回空
+
+
+def fit_power_law(currents, voltages, u_min_uv=N_FIT_MIN_UV, u_max_uv=N_FIT_MAX_UV):  # 双对数拟合 Ic 与 n 值
+    """基于 ln(U) = n*ln(I) + 截距 做最小二乘拟合，返回 (Ic, n, R^2, 点数, 最低压, 最高压)。"""
+    xs, ys, u_used = [], [], []                      # 分别存 ln(I)、ln(U) 和参与拟合的原始电压
+    for i_val, u_val in zip(currents, voltages):     # zip() 把电流和电压列表按位置一对一配对
+        if i_val > 0 and u_min_uv <= u_val <= u_max_uv:  # 筛选出拟合区间的有效点
+            xs.append(math.log(i_val))               # math.log() 是自然对数 ln()
+            ys.append(math.log(u_val))               # 存入 ln(U)
+            u_used.append(u_val)                     # 记下原始电压用于汇报拟合窗口
+
+    if len(xs) < 3:                                  # 有效点少于 3 个时不具备统计拟合意义
+        return None                                  # 直接返回空
+
+    x_mean = sum(xs) / len(xs)                       # 求 ln(I) 均值
+    y_mean = sum(ys) / len(ys)                       # 求 ln(U) 均值
+    s_xx = sum((x - x_mean) ** 2 for x in xs)        # 最小二乘分母 ∑(x-x̄)²
+    s_xy = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys))  # 分子 ∑(x-x̄)(y-ȳ)
+    s_yy = sum((y - y_mean) ** 2 for y in ys)        # 算 R² 用的 ∑(y-ȳ)²
+
+    if s_xx <= 0 or s_yy <= 0:                       # 防止分母为 0 报错
+        return None
+
+    n_val = s_xy / s_xx                              # 直线斜率即超导幂律指数 n 值
+    if n_val <= 0:                                   # n 必须大于 0 才符合物理规律
+        return None
+
+    intercept = y_mean - n_val * x_mean              # 计算直线截距
+    ic_fit = math.exp((math.log(UC_UV) - intercept) / n_val)  # 反解拟合临界电流 Ic（exp 是 e 的次方）
+    r_squared = (s_xy ** 2) / (s_xx * s_yy)          # 计算拟合优度 R²（越接近 1 越准）
+    return ic_fit, n_val, r_squared, len(xs), min(u_used), max(u_used)  # 打包返回 6 项结果
+
+
+def build_record(                                    # 定义数据打包函数：生成主 CSV 的 15 列记录
+    t_elapsed, i_set, i_meas, ramp_rate, avg_ramp_rate,
+    u_raw, u_net, u_left, u_right, status
+):
+    """打包一行 15 列的主时间序列测量记录。"""
+    if abs(i_meas) >= 1.0:                           # 电流 >= 1 A 才算接触电阻，避免零电流附近除零
+        r_left_uohm = u_left / i_meas * 1000.0       # 左接头电阻 (uOhm) = mV / A * 1000
+        r_right_uohm = u_right / i_meas * 1000.0     # 右接头电阻 (uOhm)
+    else:                                            # 电流太小时
+        r_left_uohm = None                           # 电阻留空
+        r_right_uohm = None
+
+    p_left_w = i_meas * u_left * 1e-3                # 左接头发热功率 (W) = A * mV * 10^-3
+    p_right_w = i_meas * u_right * 1e-3              # 右接头发热功率 (W)
+    p_tape_w = i_meas * u_net * 1e-6                 # 带材发热功率 (W) = A * uV * 10^-6
+
+    return (                                         # 打包成 15 列的不可变元组返回
+        t_elapsed, i_set, i_meas, ramp_rate, avg_ramp_rate,
+        u_raw, u_net, u_left, u_right,
+        r_left_uohm, r_right_uohm,
+        p_left_w, p_right_w, p_tape_w,
+        status,
+    )
+
+
+def _is_scpi_no_error(err_str):                      # 内部小帮手：同时兼容 2002 的 0,"No error" 和 FTG 的 +0 No error
+    """判断仪器错误队列返回值是否代表无错误（错误码为 0）。"""
+    parts = err_str.replace(",", " ").split()        # 把逗号当空格切开，取出最前面的错误编号文字
+    if not parts:                                    # 如果仪器返回空串，按异常处理
+        return False
+    try:
+        return int(parts[0]) == 0                    # 转成整数判断是不是 0（+0 和 0 转整数后都等于 0）
+    except ValueError:
+        return False
+
+
+def _parse_ftg_float(raw_str, label="费思电源回读"):
+    """解析费思 FTG 返回的带单位数值（如 '1.0000V'、'0.0000A'），并防止误把 mV/mA 当成 V/A。"""
+    text = raw_str.strip()
+    if len(text) >= 2 and text[-1] in ("V", "A", "W") and not text[-2].isalpha():
+        text = text[:-1].strip()
+    try:
+        return float(text)
+    except ValueError as exc:
+        raise RuntimeError(f"{label}格式异常，无法解析为数值：{raw_str!r}") from exc
+
+
+def plot_ui_curve(                                   # 新增：绘制并保存实测 U-I 曲线（线性 + 双对数）
+    records, steady_records, png_filename,
+    data_valid, trip_reason, ic_linear=None, fit_result=None, u0_drift=None
+):
+    """绘制实测 U-I 曲线（左：线性坐标含误差棒与幂律拟合；右：双对数 n 值诊断图）并保存 PNG。"""
+    if plt is None:
+        print("[提示] 未安装 matplotlib，跳过 U-I 绘图（可运行 pip install matplotlib 安装）")
+        return
+    if not records and not steady_records:
+        print("[提示] 无可用测量数据，跳过 U-I 绘图")
+        return
+
+    # 配置 Windows 常见中文字体与负号正常显示
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    # 从主记录提取高频原始点 (I_meas, U_net)；从稳态表提取台阶均值与标准差
+    i_raw = [r[2] for r in records]
+    u_raw_net = [r[6] for r in records]
+    i_st = [s[2] for s in steady_records]
+    i_st_std = [s[3] for s in steady_records]
+    u_st = [s[4] for s in steady_records]
+    u_st_std = [s[5] for s in steady_records]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.2), dpi=120)
+
+    # ---------- 左图：实测 U-I 曲线（线性坐标） ----------
+    if i_raw:
+        ax1.scatter(
+            i_raw, u_raw_net, s=12, color="#9e9e9e", alpha=0.35,
+            label="高频采样点 (含瞬态)", zorder=1
+        )
+    if i_st:
+        ax1.errorbar(
+            i_st, u_st, xerr=i_st_std, yerr=u_st_std,
+            fmt="o-", color="#1f77b4", markersize=4.5, linewidth=1.6,
+            capsize=2.5, elinewidth=1.0, label="稳态台阶均值 (±SD)", zorder=3
+        )
+
+    ax1.axhline(0.0, color="#666666", linewidth=0.8, linestyle=":")
+    ax1.axhline(UC_UV, color="#d62728", linewidth=1.2, linestyle="--", label=f"判据 Uc = {UC_UV:.1f} μV")
+
+    ref_u = u_st if u_st else u_raw_net
+    max_u = max(ref_u) if ref_u else 0.0
+    if max_u >= UC_UV * 1.2:
+        ax1.axhline(
+            U_SOFT_PROTECT_UV, color="#ff7f0e", linewidth=1.1, linestyle="-.",
+            label=f"软保护 = {U_SOFT_PROTECT_UV:.1f} μV"
+        )
+
+    if fit_result is not None:
+        ic_fit, n_val, r_sq, _, _, _ = fit_result
+        i_lo = max(1e-3, min(i_st) if i_st else ic_fit * 0.5)
+        i_hi = max(i_st) if i_st else ic_fit * 1.05
+        if i_hi <= i_lo:
+            i_hi = i_lo + 1.0
+        y_cap = max(max_u * 1.35, U_SOFT_PROTECT_UV * 1.15, UC_UV * 2.0)
+
+        fit_x, fit_y = [], []
+        for k in range(200):
+            iv = i_lo + (i_hi - i_lo) * k / 199.0
+            expo = n_val * math.log(iv / ic_fit)
+            if expo < 50.0:
+                uv = UC_UV * math.exp(expo)
+                if uv <= y_cap:
+                    fit_x.append(iv)
+                    fit_y.append(uv)
+        if fit_x:
+            ax1.plot(
+                fit_x, fit_y, color="#d62728", linewidth=1.8,
+                label=f"幂律拟合 (Ic={ic_fit:.2f} A, n={n_val:.2f})", zorder=4
+            )
+        ax1.scatter([ic_fit], [UC_UV], color="#d62728", marker="*", s=120, zorder=5)
+        ax1.axvline(ic_fit, color="#d62728", linewidth=0.9, linestyle=":", alpha=0.7)
+    elif ic_linear is not None:
+        ax1.scatter(
+            [ic_linear], [UC_UV], color="#d62728", marker="*", s=120,
+            label=f"线性插值 Ic={ic_linear:.2f} A", zorder=5
+        )
+        ax1.axvline(ic_linear, color="#d62728", linewidth=0.9, linestyle=":", alpha=0.7)
+
+    ax1.set_title("实测 U-I 曲线（线性坐标）", fontsize=11)
+    ax1.set_xlabel("实测电流 I (A)", fontsize=10)
+    ax1.set_ylabel("带材净电压 U_net (μV)", fontsize=10)
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="best", fontsize=8.5)
+
+    # ---------- 右图：双对数 U-I 曲线（幂律 n 值诊断） ----------
+    pos_st = [(iv, uv) for iv, uv in zip(i_st, u_st) if iv > 0 and uv > 0]
+    if pos_st:
+        ax2.loglog(
+            [p[0] for p in pos_st], [p[1] for p in pos_st],
+            "o", color="#1f77b4", markersize=5, label="正压稳态点"
+        )
+        ax2.axhline(UC_UV, color="#d62728", linewidth=1.1, linestyle="--", label=f"Uc = {UC_UV:.1f} μV")
+        ax2.axhspan(
+            N_FIT_MIN_UV, N_FIT_MAX_UV, color="#ffd54f", alpha=0.18,
+            label=f"拟合区 ({N_FIT_MIN_UV:g}~{N_FIT_MAX_UV:g} μV)"
+        )
+        if fit_result is not None:
+            ic_fit, n_val, r_sq, _, _, _ = fit_result
+            fit_pts_xy = [(iv, uv) for iv, uv in pos_st if N_FIT_MIN_UV <= uv <= N_FIT_MAX_UV]
+            if fit_pts_xy:
+                ax2.loglog(
+                    [p[0] for p in fit_pts_xy], [p[1] for p in fit_pts_xy],
+                    "o", color="#d62728", markersize=6, label="参与拟合点", zorder=4
+                )
+                i_f1 = min(p[0] for p in fit_pts_xy) * 0.98
+                i_f2 = max(p[0] for p in fit_pts_xy) * 1.02
+                u_f1 = UC_UV * math.exp(min(50.0, n_val * math.log(i_f1 / ic_fit)))
+                u_f2 = UC_UV * math.exp(min(50.0, n_val * math.log(i_f2 / ic_fit)))
+                ax2.loglog(
+                    [i_f1, i_f2], [u_f1, u_f2], "-", color="#d62728", linewidth=2.0,
+                    label=f"拟合线 (n={n_val:.2f}, R²={r_sq:.4f})", zorder=5
+                )
+        ax2.legend(loc="best", fontsize=8.5)
+    else:
+        ax2.text(
+            0.5, 0.5, "暂无正电压稳态点\n（带材全程处于零阻态或未形成稳态台阶）",
+            ha="center", va="center", transform=ax2.transAxes, fontsize=10, color="#666666"
+        )
+
+    ax2.set_title("双对数 U-I 曲线（幂律 n 值诊断）", fontsize=11)
+    ax2.set_xlabel("实测电流 I (A)", fontsize=10)
+    ax2.set_ylabel("带材净电压 U_net (μV)", fontsize=10)
+    ax2.grid(True, which="both", linestyle="--", alpha=0.35)
+
+    # ---------- 顶部总标题汇总关键指标 ----------
+    drift_txt = f"{u0_drift:+.3f} μV" if u0_drift is not None else "N/A"
+    valid_txt = "" if data_valid else " [本底漂移超限/未校验]"
+    if fit_result is not None:
+        ic_fit, n_val, r_sq, _, _, _ = fit_result
+        summary_txt = f"Ic_fit = {ic_fit:.2f} A, n = {n_val:.2f}, R² = {r_sq:.5f}"
+    elif ic_linear is not None:
+        summary_txt = f"Ic_linear = {ic_linear:.2f} A"
+    else:
+        summary_txt = "未跨过 Uc"
+
+    fig.suptitle(
+        f"超导带材实测 U-I 曲线 (L2={L2_CM:.1f} cm, Uc={UC_UV:.1f} μV) | "
+        f"{summary_txt} | 本底漂移={drift_txt}{valid_txt}\n停机原因: {trip_reason}",
+        fontsize=10.5
+    )
+
+    fig.tight_layout(rect=[0, 0, 1, 0.90])
+    fig.savefig(png_filename, dpi=300, bbox_inches="tight")
+    print(f"4) 实测 U-I 曲线图已保存至: {png_filename}")
+
+    if SHOW_PLOT_WINDOW:
+        plt.show()
+    plt.close(fig)
+
+
+# ===================== 第 3 部分：仪器操作封装（仿真版 vs 真实版） =====================
+class MockHardware:                                  # 定义【仿真仪器类】：把状态数据和操作方法打包在一起
+    """【仿真仪器模拟器】：单次采样物理电流一致，支持 8 种故障注入测试。"""
+
+    def __init__(self, fault_mode="Normal"):         # 初始化函数：创建仿真仪器对象时自动运行
+        self.fault_mode = fault_mode                 # self. 表示属于这台仪器自己、全类通用的属性
+        self.current_set = 0.0                       # 当前设定电流，初始 0 A
+        self.output_on = False                       # 输出开关状态，初始关闭(False)
+        self.v_limit = 0.0                           # 常规限压值
+        self.ovp_v = 0.0                             # 过压保护值
+        self.ocp_a = 0.0                             # 过流保护值
+
+        self.thermal_emf_uv = 2.4                    # 初始温差热电动势 2.4 uV
+        self.r_left_ohm = 5e-6                       # 正常左接头电阻 5 uOhm (5×10^-6 Ω)
+        self.r_right_ohm = 8e-6                      # 正常右接头电阻 8 uOhm
+        self.sim_start_t = time.perf_counter()       # 记下仿真器启动时刻（漂移模式计时用）
+        self.noise_spike_done = False                # 单次开关：标记 Noise 干扰尖峰是否已放过(False=还没)
+
+    def _get_true_current(self):                     # 下划线开头表示内部专用帮手：返回回路真实物理电流
+        return self.current_set if self.output_on else 0.0  # 一行 if-else：开着返设定电流，关着返 0
+
+    def _get_current_thermal_emf(self):              # 内部帮手：返回当前时刻热电动势
+        if self.fault_mode == "Drift":               # == 判断是否相等；如果是漂移模式
+            elapsed = time.perf_counter() - self.sim_start_t  # 计算启动至今经过的秒数
+            return self.thermal_emf_uv + 0.02 * elapsed       # 每秒线性漂移 +0.02 uV
+        return self.thermal_emf_uv                   # 其他模式保持固定 2.4 uV
+
+    def setup_instruments(self, v_limit_v, ovp_v, ocp_a):  # 配置电源参数（保持输出关闭）
+        self.v_limit = v_limit_v
+        self.ovp_v = ovp_v
+        self.ocp_a = ocp_a
+        self.current_set = 0.0                       # 设定电流清零
+        self.output_on = False                       # 确保输出关闭
+        print(                                       # 括号里相邻两段字符串会自动无缝拼成一行打印
+            f"[仿真电源] 故障模式={self.fault_mode} | 限压={v_limit_v:.2f} V, "
+            f"OVP={ovp_v:.2f} V, OCP={ocp_a:.1f} A（输出尚未开启）"
+        )
+
+    def enable_output(self):                         # 正式打开仿真电源输出
+        self.current_set = 0.0                       # 先确保 0 A 起步
+        self.output_on = True                        # 打开输出开关
+        print("[仿真电源] 输出已开启")
+
+    def set_current(self, current_a):                # 设置目标电流
+        self.current_set = current_a
+
+    def read_current_from_shunt(self):               # 模拟通过分流器测电流
+        i_true = self._get_true_current()            # 获取真实物理电流
+        if not self.output_on:                       # 输出关着时返回 0
+            return 0.0
+        return max(0.0, i_true + random.gauss(0, 0.05))  # 叠加 0.05 A 高斯噪声，且不小于 0
+
+    def read_tape_voltage_uv(self):                  # 模拟纳伏表读带材电压(uV)，并按模式注入故障
+        i_true = self._get_true_current()            # 使用与接头一致的真实物理电流
+
+        if self.fault_mode == "Communication_Error" and i_true >= 140.0:  # 140 A 注入通信超时
+            raise RuntimeError("模拟仪器通信超时无响应 (VISA Timeout)")
+
+        if self.fault_mode == "NaN" and i_true >= 140.0:                  # 140 A 注入无效非数字 NaN
+            return float("nan")
+
+        ic_true, n_true = 250.0, 25.0                                     # 仿真带材真值：Ic=250 A, n=25
+        u_sc_uv = UC_UV * ((i_true / ic_true) ** n_true) if i_true > 0 else 0.0  # 幂律公式算超导压降
+        noise_uv = random.gauss(0, 0.03)                                  # 0.03 uV 随机白噪声
+        u_total = self._get_current_thermal_emf() + u_sc_uv + noise_uv    # 合成带材原始电压
+
+        if self.fault_mode == "Quench" and i_true >= 180.0:               # 180 A 注入 +65 uV 硬失超
+            u_total += 65.0
+
+        if self.fault_mode == "Noise" and i_true >= 160.0 and not self.noise_spike_done:  # 160 A 单次 +20 uV 尖峰
+            self.noise_spike_done = True                                  # 翻面为 True，下次不再加尖峰
+            u_total += 20.0
+
+        return u_total                                                    # 返回模拟电压(uV)
+
+    def read_left_voltage_mv(self):                  # 模拟读左接头压降(mV)
+        i_true = self._get_true_current()
+        r_left = 40e-6 if (self.fault_mode == "Left_Fault" and i_true >= 150.0) else self.r_left_ohm  # 150 A 恶化至 40 uΩ
+        u_mv = i_true * r_left * 1000.0              # 欧姆定律换算为毫伏
+        return u_mv + random.gauss(0, 0.001)         # 叠加 0.001 mV 噪声返回
+
+    def read_right_voltage_mv(self):                 # 模拟读右接头压降(mV)
+        i_true = self._get_true_current()
+        r_right = 40e-6 if (self.fault_mode == "Right_Fault" and i_true >= 150.0) else self.r_right_ohm  # 150 A 恶化至 40 uΩ
+        u_mv = i_true * r_right * 1000.0             # 欧姆定律换算为毫伏
+        return u_mv + random.gauss(0, 0.001)         # 叠加噪声返回
+
+    def emergency_shutdown(self, reason=""):         # 紧急关断仿真电源
+        self.current_set = 0.0                       # 电流归零
+        self.output_on = False                       # 关闭输出
+        print(f"\n[!!! 保护关断 !!!] 原因: {reason}") # \n 先换行再打印原因
+        print("[仿真电源] 已置 CURR = 0 A 并关闭输出")
+
+    def close(self):                                 # 关闭连接（与真机类保持同名接口）
+        pass                                         # pass 表示空操作占位
+
+
+class FTGConnection:                                 # 费思 FTG 通信适配层：把 UDP/TCP/RS232/GPIB 统一成 write/query
+    """封装费思 FTG 电源的 4 种物理连接方式，对外统一提供 write()、query() 和 close()。"""
+
+    def __init__(self, rm, mode):                    # 接收 VISA 总管 rm 和连接模式 mode
+        self.mode = mode                             # 记下当前连接模式
+        self.sock = None                             # UDP 套接字句柄（仅 LAN_UDP 使用）
+        self.inst = None                             # PyVISA 仪器句柄（LAN_TCP / RS232 / GPIB 使用）
+
+        if mode == "LAN_UDP":                        # 方式 1：编程手册默认的以太网 UDP 7000
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # 创建 IPv4 UDP 套接字
+            self.sock.settimeout(3.0)                # 3 秒无回包直接抛超时异常
+        elif mode == "LAN_TCP":                      # 方式 2：用户手册的以太网 TCP 7001
+            self.inst = rm.open_resource(f"TCPIP0::{FTG_IP}::{FTG_TCP_PORT}::SOCKET")
+            self.inst.timeout = 3000                 # 超时 3000 毫秒
+            self.inst.write_termination = "\n"       # 编程手册 2.2.4 规定结束符为 LF (\n)
+            self.inst.read_termination = "\n"
+        elif mode == "RS232":                        # 方式 3：RS232 串口
+            self.inst = rm.open_resource(PSU_RS232_ADDR)
+            self.inst.baud_rate = PSU_RS232_BAUD     # 波特率默认 9600
+            self.inst.data_bits = 8                  # 8 位数据位
+            self.inst.parity = pyvisa.constants.Parity.none  # 无校验
+            self.inst.timeout = 3000
+            self.inst.write_termination = "\n"
+            self.inst.read_termination = "\n"
+        elif mode == "GPIB":                         # 方式 4：选配 GPIB 卡（默认地址 5）
+            self.inst = rm.open_resource(PSU_GPIB_ADDR)
+            self.inst.timeout = 3000
+            self.inst.write_termination = "\n"
+            self.inst.read_termination = "\n"
+        else:                                        # 填错了模式名字直接报错提醒
+            raise ValueError(f"不支持的 PSU_CONN_MODE：{mode}（仅支持 LAN_UDP/LAN_TCP/RS232/GPIB）")
+
+    def write(self, cmd):                            # 只发不收（用于设电压、设电流、开关输出）
+        if self.mode == "LAN_UDP":                   # UDP 模式：拼上 \n 转成字节流发往目标 IP 和 7000 端口
+            self.sock.sendto((cmd + "\n").encode("ascii"), (FTG_IP, FTG_UDP_PORT))
+        else:                                        # TCP / RS232 / GPIB 直接走 pyvisa 的 write
+            self.inst.write(cmd)
+
+    def query(self, cmd):                            # 一问一答（用于查身份、回读保护值、回读电流）
+        if self.mode == "LAN_UDP":                   # UDP 模式：先发指令，再等待接收最多 4096 字节回复
+            self.write(cmd)
+            data, _ = self.sock.recvfrom(4096)
+            return data.decode("ascii", errors="ignore").strip()  # 字节流转文字并剥掉首尾回车空格
+        return self.inst.query(cmd).strip()          # PyVISA 模式直接一问一答并剥掉回车
+
+    def close(self):                                 # 关闭电源底层连接
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+        if self.inst is not None:
+            try:
+                self.inst.close()
+            except Exception:
+                pass
+
+
+class RealHardware:                                  # 定义【真实仪器类】：Keithley 2002 + 费思 FTG
+    """
+    【真实仪器控制类】
+- 带材电压：Keithley Model 2002 (GPIB0::16::INSTR, 200 mV, 1 PLC, Normal 校零，已实测验证)
+- 直流恒流源：费思科技 FTG 系列 (标准 SCPI 协议，内置 16 位电流回读，去现场前须在面板将协议改 SCPI 并重启)
+- 接头电压：REAL_ENABLE_JOINT_MONITORING=False 时允许两机联调期暂置 0.0 mV；后续接入 DAQ 再开启
+    """
+
+    def __init__(self):                              # 初始化：打开真实仪器的通信连接
+        if pyvisa is None:                           # 若未安装 pyvisa 则报错提示
+            raise RuntimeError("未安装 pyvisa，请先运行: pip install pyvisa")
+        self.rm = None                               # 先把所有句柄置空，防止中途连接失败时 close() 报错
+        self.psu = None                              # 费思 FTG 电源封装对象
+        self.nvm = None                              # 带材电压表：Keithley Model 2002
+        self.dmm = None                              # 可选外置分流器台式万用表
+
+        self.rm = pyvisa.ResourceManager()           # 创建 VISA 仪器资源总管
+
+        # ---------- 1) 【已验证】连接 Keithley Model 2002 ----------
+        self.nvm = self.rm.open_resource(NVM_ADDR)   # 按地址 GPIB0::16::INSTR 打开 2002
+        self.nvm.timeout = 5000                      # 超时设 5000 ms（5 秒），留足复位和校零余量
+        self.nvm.write_termination = "\n"            # 2002 GPIB 使用单个换行符 \n 结尾（无 PyVISA 警告）
+        self.nvm.read_termination = "\n"             # 接收结束符同样设为 \n
+
+        # ---------- 2) 连接费思 FTG 直流恒流源 ----------
+        self.psu = FTGConnection(self.rm, PSU_CONN_MODE)  # 按配置打开 LAN_UDP / LAN_TCP / RS232 / GPIB
+
+        # ---------- 3) 可选：仅关闭电源内置回读时才连接外置分流器万用表 ----------
+        if not REAL_USE_PSU_INTERNAL_CURRENT:
+            self.dmm = self.rm.open_resource(DMM_ADDR)
+            self.dmm.timeout = 2000
+
+    def _setup_keithley_2002(self):                  # 内部帮手：按实测最佳参数配置 Keithley Model 2002
+        """【已实测通过】配置 Keithley 2002：200 mV 固定量程 + 1 PLC + Normal 普通校零。"""
+        idn = self.nvm.query("*IDN?").strip()        # 问候仪器核对身份，防地址接错
+        if "2002" not in idn:                        # 如果回传的身份字符串里不含 "2002"
+            raise RuntimeError(f"带材电压表型号不符，期望 Model 2002，实际回读：{idn}")
+        print(f"[真机自检] 已连接带材电压表: {idn}")
+
+        self.nvm.write("*RST")                                      # 复位到 GPIB 默认态（自动关掉拖慢响应的数字滤波）
+        self.nvm.write(":SENSe:FUNCtion 'VOLT:DC'")                 # 切换到直流电压测量模式
+        self.nvm.write(f":SENSe:VOLT:DC:RANGe {K2002_RANGE_V}")     # 锁死 0.2 V (200 mV) 最低固定量程，禁止自动换挡
+        self.nvm.write(f":SENSe:VOLT:DC:NPLCycles {K2002_NPLC}")    # 设 1 PLC 积分时间抑制 50 Hz 交流干扰
+
+        # 先在默认同步校零下读 1 次，让 200 mV 量程完成一次干净的内部零点与增益刷新
+        _ = self.nvm.query(":READ?")
+
+        # 再切到实测最优的 Normal 普通校零（单次耗时从 105 ms 降到 56.6 ms，且零点不漂）
+        self.nvm.write(":SYSTem:AZERo:STATe ON")
+        self.nvm.write(f":SYSTem:AZERo:TYPE {K2002_AZERO_TYPE}")
+        time.sleep(0.2)                                             # 等 0.2 秒让内部模式切换彻底稳定
+        _ = self.nvm.query(":READ?")                                # 丢弃切换后的第 1 个过渡读数
+
+        err = self.nvm.query(":SYSTem:ERRor?").strip()              # 查错误队列，确保以上全部指令 0 报错
+        if not _is_scpi_no_error(err):                              # 正常应返回 0,"No error"
+            raise RuntimeError(f"Keithley 2002 初始化报错：{err}")
+        print(
+            f"[真机配置] Keithley 2002 就绪 | 量程={K2002_RANGE_V*1000:.0f} mV, "
+            f"积分={K2002_NPLC} PLC, 校零={K2002_AZERO_TYPE}, 错误={err}"
+        )
+
+    def _setup_faith_ftg(self, v_limit_v, ovp_v, ocp_a):  # 内部帮手：按 SCPI 编程手册配置费思 FTG
+        """按《FTP&FTG SCPI 编程手册 V3.1》配置费思 FTG 电源（保持输出关闭）。"""
+        self.psu.write("*CLS")                       # 清空电源历史事件与错误队列
+        idn = self.psu.query("*IDN?")                # 查询电源身份（如 Faith,6900A,0,V1.00）
+        print(f"[真机自检] 已连接费思直流电源 ({PSU_CONN_MODE}): {idn}")
+
+        # 1) 先强关输出、清除旧保护锁存，并切回 VI 定态模式 + CC 电流优先（防开机电流过冲）
+        self.psu.write("OUTPut:STATe OFF")           # 关键安全动作：确保输出关闭再改参数
+        self.psu.write("OUTPut:PROTect:CLEar")       # 清除可能残留的上次保护标志
+        self.psu.write("OUTPut:FUNCtion VI")         # 切到标准定态 V-I 模式
+        self.psu.write("SOURce:PRIority CURR")       # 设为 CC 电流优先（注：斜率请直接在面板设置，不走 SCPI）
+
+        # 2) 写入常规限压、0 A 初始电流、防误输电流上限，以及 OVP / OCP 保护值
+        self.psu.write(f"SOURce:VOLTage {v_limit_v:.3f}")        # 常规电压上限 (V)
+        self.psu.write("SOURce:CURRent 0.000")                   # 电流设定归零
+        self.psu.write(f"SOURce:CURRent:LIMit:HIGH {I_MAX_A:.2f}")  # 电源内部防误输电流上限 (A)
+        self.psu.write(f"OUTPut:PROTect:VOLTage {ovp_v:.3f}")    # 软件过压保护 OVP (V)
+        self.psu.write(f"OUTPut:PROTect:CURRent {ocp_a:.2f}")    # 软件过流保护 OCP (A)
+        self.psu.write("OUTPut:PROTect:CMF 0")                   # 测前校零期间暂关 CMF，开启输出前再启用
+
+        # 3) 回读验证 OVP / OCP 是否真正写入成功，不符则拒绝继续
+        ovp_read = _parse_ftg_float(self.psu.query("OUTPut:PROTect:VOLTage?"), "OVP回读")
+        ocp_read = _parse_ftg_float(self.psu.query("OUTPut:PROTect:CURRent?"), "OCP回读")
+        if abs(ovp_read - ovp_v) > 0.2 or abs(ocp_read - ocp_a) > 2.0:
+            raise RuntimeError(
+                f"费思电源保护参数回读不符！OVP期望{ovp_v}/实读{ovp_read}，"
+                f"OCP期望{ocp_a}/实读{ocp_read}"
+            )
+
+        # 4) 核对错误队列（正常应返回 +0 No error）
+        err = self.psu.query("SYSTem:ERRor?")
+        if not _is_scpi_no_error(err):
+            raise RuntimeError(f"费思 FTG 初始化报错：{err}")
+
+        print(
+            f"[真机配置] 费思 FTG 就绪 | CC优先, 限压={v_limit_v:.2f} V, "
+            f"OVP={ovp_read:.2f} V, OCP={ocp_read:.1f} A, 错误={err}（输出尚未开启）"
+        )
+
+    def setup_instruments(self, v_limit_v, ovp_v, ocp_a):  # 配置全部真实仪器（严格保持电源输出关闭！）
+        self._setup_keithley_2002()                        # 1) 配置 Keithley 2002 带材电压表
+        self._setup_faith_ftg(v_limit_v, ovp_v, ocp_a)     # 2) 配置费思 FTG 电源（保持 OFF）
+
+        if self.dmm is not None:                           # 3) 若启用了外置分流器台式表，一并配置量程
+            self.dmm.write("CONF:VOLT:DC 0.1")             # 固定 0.1 V 量程覆盖 75 mV 分流器
+
+        if not REAL_ENABLE_JOINT_MONITORING:               # 明确提示当前处于两机联调模式，防误以为接头在监测
+            print("[注意] 当前 REAL_ENABLE_JOINT_MONITORING=False，左右接头电压通道暂置 0.0 mV（未接入硬件监测）")
+
+    def enable_output(self):                               # 测前校零全部通过后，再正式打开真实电源输出
+        self.psu.write("SOURce:CURRent 0.000")             # 开机前再次确保电流设定为 0 A
+        if FTG_CMF_TIMEOUT_S > 0:                          # 开启通讯超时保护（电脑死机/断网自动断电）
+            self.psu.write(f"OUTPut:PROTect:CMF {int(FTG_CMF_TIMEOUT_S)}")
+        self.psu.write("OUTPut:STATe ON")                  # 正式开启 FTG 输出
+        print(f"[费思电源] 输出已开启（起始 0.0 A | 通讯超时保护 CMF={FTG_CMF_TIMEOUT_S} s）")
+
+    def set_current(self, current_a):                      # 设置费思 FTG 目标电流
+        self.psu.write(f"SOURce:CURRent {current_a:.3f}")  # 下发新电流设定值 (A)
+
+    def read_current_from_shunt(self):                     # 读取实测电流 (A)：默认走 FTG 内置 16 位回读
+        if REAL_USE_PSU_INTERNAL_CURRENT:
+            return _parse_ftg_float(self.psu.query(FTG_CURRENT_QUERY_CMD), "电源电流回读")
+        v_shunt_v = float(self.dmm.query("READ?").strip())       # 若接了外置台式表，读分流器电压(V)
+        return v_shunt_v / SHUNT_RESISTANCE_OHM                  # I = U / R 换算成实测电流(A)
+
+    def read_tape_voltage_uv(self):                        # 【已实测通过】Keithley 2002 读带材电压并转微伏
+        raw_str = self.nvm.query(":READ?").strip()         # 实测返回纯科学计数法数字（单位 V）
+        v_tape_v = float(raw_str)                          # 若开路溢出则为 9.9e37，紧接着会被 validate_reading 拦住
+        return v_tape_v * 1e6                              # 乘 10^6 换算成微伏 (uV)
+
+    def read_left_voltage_mv(self):                        # 读取左接头电压(mV)
+        if not REAL_ENABLE_JOINT_MONITORING:               # 两机联调期暂未接接头采集硬件，返回 0.0 占位
+            return 0.0
+        raise NotImplementedError("左接头电压硬件采集尚未编写，请接入 DAQ/台式表后在此填入读数代码")
+
+    def read_right_voltage_mv(self):                       # 读取右接头电压(mV)
+        if not REAL_ENABLE_JOINT_MONITORING:               # 两机联调期暂未接接头采集硬件，返回 0.0 占位
+            return 0.0
+        raise NotImplementedError("右接头电压硬件采集尚未编写，请接入 DAQ/台式表后在此填入读数代码")
+
+    def emergency_shutdown(self, reason=""):               # 真实电源紧急关断
+        print(f"\n[!!! 保护关断 !!!] 原因: {reason}")
+        if self.psu is None:                               # 如果连电源都还没连上就报错了，直接跳过发指令
+            return
+        try:                                               # 用 try 保护关断过程，防止断线导致崩溃
+            self.psu.write("SOURce:CURRent 0.000")         # 先将电流设定归零
+            time.sleep(0.05)                               # 等待 50 ms
+            self.psu.write("OUTPut:STATe OFF")             # 再彻底关闭电源输出
+            self.psu.write("OUTPut:PROTect:CMF 0")         # 输出已关闭，顺手关掉 CMF 防止测后校零期间误报 CMF
+            print("[费思电源] 已下发 SOURce:CURRent 0.000 与 OUTPut:STATe OFF")
+        except Exception as exc:                           # 若关断指令失败则大声告警
+            print(f"[严重警告] 远程关断失败，请立即按下电源急停或面板 On/Off 键！错误: {exc}")
+
+    def close(self):                                       # 逐台安全解锁面板并关闭通信句柄
+        if self.psu is not None:
+            try:
+                self.psu.write("SYSTem:LOCal")             # 释放 FTG 前面板按键锁，恢复本地手动操作
+            except Exception:
+                pass
+            self.psu.close()
+        for inst in (self.nvm, self.dmm):                  # 关闭 2002 和可选外置万用表
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+        if self.rm is not None:                            # 关闭 VISA 资源总管
+            try:
+                self.rm.close()
+            except Exception:
+                pass
+
+
+# ===================== 第 4 部分：主测试与全通道监控流程 =====================
+def run_ic_test_with_quench_protection():            # 定义主测控流程总函数
+    hw = None                                        # 先占位，确保哪怕创建仪器对象时报错，finally 也能安全收尾
+    records = []                                     # 存全部高频采样记录 (写入主 CSV)
+    steady_records = []                              # 存每个台阶的稳态汇总 (写入 _steady.csv)
+
+    current_step_samples = []                        # 临时桶：只装当前台阶跳过瞬态后的稳态点
+    step_avg_currents = []                           # 存各已完成台阶的平均电流 (算 Ic/n 用)
+    step_avg_voltages = []                           # 存各已完成台阶的平均净电压 (算 Ic/n 用)
+
+    # 预先初始化状态与故障档案变量，确保随时出错都能安全收尾写报告
+    trip_reason = "正常结束"                          # 默认停机原因
+    fault_ctx = {"channel": "初始化"}                 # 字典：实时记录当前正在读写的仪器通道
+    fault_time_str = ""                              # 故障发生年月日时分秒
+    fault_elapsed_s = None                           # 故障时已运行秒数
+    fault_i_set = None                               # 故障时的设定电流
+    fault_channel = ""                               # 最终确认的故障通道
+    last_valid = None                                # 保存最近一次完整的有效全通道读数
+
+    t_start = None                                   # 升流总秒表起点
+    i_target = 0.0                                   # 当前目标电流，从 0 A 起步
+    u0_before = None                                 # 测前零电流本底 (uV)
+    t0_before_str = ""                               # 测前校零时间
+    u0_after = None                                  # 测后零电流本底 (uV)
+    t0_after_str = ""                                # 测后校零时间
+    u0_drift = None                                  # 本底漂移 = 测后 - 测前
+
+    prev_step_i = None                               # 上一个稳态台阶平均电流
+    prev_step_t = None                               # 上一个稳态台阶平均时刻
+    avg_ramp_rate = None                             # 台阶平均升流速率 (A/s)
+
+    def finalize_current_step(step_i_set):           # 内部帮手函数：结算当前台阶稳态均值与标准差
+        """把当前台阶稳态池求均值与标准差，写入稳态表并更新台阶平均升流速率。"""
+        nonlocal prev_step_i, prev_step_t, avg_ramp_rate  # 声明直接修改外层主函数的这三个变量
+        if not current_step_samples:                 # 空列表视为 False；没采到稳态点则直接撤退防除零
+            return
+
+        n_pts = len(current_step_samples)            # 本台阶稳态样本数
+        t_now_list = [p[0] for p in current_step_samples]  # 抽出所有秒表时刻
+        t_el_list = [p[1] for p in current_step_samples]   # 抽出所有已耗时
+        i_list = [p[2] for p in current_step_samples]      # 抽出所有实测电流
+        u_list = [p[3] for p in current_step_samples]      # 抽出所有带材净电压
+
+        t_now_avg = sum(t_now_list) / n_pts          # 算平均秒表时刻
+        t_el_avg = sum(t_el_list) / n_pts            # 算平均已耗时
+        i_avg = sum(i_list) / n_pts                  # 算平均电流
+        u_avg = sum(u_list) / n_pts                  # 算平均净电压
+        i_std = calc_sample_std(i_list, i_avg)       # 算电流标准差
+        u_std = calc_sample_std(u_list, u_avg)       # 算电压标准差
+
+        if prev_step_i is not None and (t_now_avg - prev_step_t) > 0:  # 第 2 个台阶起算台阶平均速率
+            avg_ramp_rate = (i_avg - prev_step_i) / (t_now_avg - prev_step_t)
+
+        step_avg_currents.append(i_avg)              # 存入稳态电流总表
+        step_avg_voltages.append(u_avg)              # 存入稳态电压总表
+        steady_records.append((                      # 存入 8 列稳态汇总表
+            t_el_avg, step_i_set, i_avg, i_std, u_avg, u_std, n_pts, avg_ramp_rate
+        ))
+
+        prev_step_i = i_avg                          # 更新“上台阶电流”供下次相减
+        prev_step_t = t_now_avg                      # 更新“上台阶时刻”
+        current_step_samples.clear()                 # 倒空临时稳态桶，迎接下一个台阶
+
+    try:                                             # try 保护罩：内部任何异常或 Ctrl+C 都会触发安全关断
+        # ---------- 步骤 0：根据开关选择仿真仪器或真实仪器 ----------
+        if SIMULATION_MODE:                          # True：使用 8 模式仿真器
+            hw = MockHardware(fault_mode=SIM_FAULT_MODE)
+        else:                                        # False：使用真实仪器
+            if not REAL_SYSTEM_VERIFIED:             # 二级安全锁未解除前禁止跑全套真机实验
+                raise RuntimeError(
+                    "安全锁拦截：去现场完成费思 FTG 单机空载 SCPI 联调后，"
+                    "请先核对 OVP/OCP 不超电源额定值，再将 REAL_SYSTEM_VERIFIED 改为 True"
+                )
+            fault_ctx["channel"] = "建立仪器连接 (VISA/Socket)"
+            hw = RealHardware()                      # 创建并连接真实仪器
+
+        # ---------- 步骤 1：配置电源与全部测量仪器（输出保持关闭） ----------
+        fault_ctx["channel"] = "仪器初始化 (K2002/FTG)"
+        hw.setup_instruments(PSU_VOLTAGE_LIMIT_V, PSU_OVP_V, PSU_OCP_A)  # 初始化仪表
+        time.sleep(0.2)                              # 等待 0.2 秒稳定
+
+        # ---------- 步骤 2：开机前检查全部测量通道 ----------
+        _ = read_measurements(hw, 0.0, fault_ctx)    # 试读 4 路仪器检查是否正常（返回值用 _ 丢弃）
+        print("[自检通过] 电流、带材电压、左/右接头电压通道读数均有效")
+
+        # ---------- 步骤 3：测试前零电流校准（30 次平均） ----------
+        u0_before, t0_before_str = calibrate_zero(hw, fault_ctx)  # 测前校零并记时间
+        print(f"测前零电流本底 U0_before = {u0_before:.3f} uV ({t0_before_str})")
+
+        # ---------- 步骤 4：正式开启电源输出 ----------
+        fault_ctx["channel"] = "电源输出使能 (FTG)"
+        hw.enable_output()                           # 打开电源输出（此时电流仍为 0 A）
+        time.sleep(0.2)                              # 等待 0.2 秒稳定
+
+        print(                                       # 打印保护配置总览
+            f"保护配置: Uc={UC_UV:.1f} uV | 软保护={U_SOFT_PROTECT_UV:.1f} uV "
+            f"(回差恢复<{U_RECOVERY_UV:.1f} uV) | 紧急保护={U_HARD_TRIP_UV:.1f} uV | "
+            f"稳态延迟={STABLE_DELAY_S:.2f} s\n"
+        )
+        print(                                       # 打印对齐表头（:>7 表示右对齐占 7 格）
+            f"{'时间(s)':>7} | {'设定I(A)':>7} | {'实测I(A)':>7} | "
+            f"{'净压U(uV)':>9} | {'左极(mV)':>8} | {'右极(mV)':>8} | 状态"
+        )
+        print("-" * 74)                              # 画一条 74 字符宽的横线
+
+        # ---------- 步骤 5：初始化时钟与初始 0 A 台阶 ----------
+        t_start = time.perf_counter()                # 记下 0.00 秒起点
+        i_target = 0.0                               # 目标电流从 0 A 开始
+        fault_ctx["channel"] = "电源电流设定 (FTG)"
+        hw.set_current(i_target)                     # 下发 0 A 命令
+        last_step_time = t_start                     # 记下本次调流时刻
+        next_step_time = t_start + STEP_INTERVAL_S   # 约定 0.5 秒后再升下一步
+
+        i_previous = None                            # 上一次实测电流（算瞬时 dI/dt 用）
+        t_previous = None                            # 上一次读数时刻
+        should_print = True                          # 单次打印开关：初始 True 让第 1 轮先打一行
+
+        # ---------- 步骤 6：核心高频保护监测 + 稳态过滤 + 分段升流循环 ----------
+        while True:                                  # 主循环持续运转，直到 break 或抛异常
+            loop_start = time.perf_counter()         # 记下本轮循环起点，用来在末尾计算自适应休眠时间
+
+            # 1) 读取全部 4 路仪器数据（NaN、9.9E37 溢出或通信超时将在此直接抛异常）
+            i_meas, u_raw_uv, u_net_uv, u_left_mv, u_right_mv = read_measurements(
+                hw, u0_before, fault_ctx
+            )
+
+            # 2) 更新时间戳、瞬时变化率及“最后一次有效测量记录”
+            t_now = time.perf_counter()              # 当前秒表读数
+            t_elapsed = t_now - t_start              # 已运行秒数
+            last_valid = {                           # 刷新末次有效数据字典（故障留档用）
+                "time_s": t_elapsed,
+                "i_set": i_target,
+                "i_meas": i_meas,
+                "u_net": u_net_uv,
+                "u_left": u_left_mv,
+                "u_right": u_right_mv,
+            }
+
+            if i_previous is not None:               # 第 2 轮起算相邻采样点的瞬时升流率 dI/dt
+                dt = t_now - t_previous
+                ramp_rate = (i_meas - i_previous) / dt if dt > 0 else None
+            else:
+                ramp_rate = None
+            i_previous = i_meas                      # 更新上一次电流
+            t_previous = t_now                       # 更新上一次时刻
+
+            # 3) 最高优先级：检查紧急软件保护
+            fault_ch, reason = check_protection(i_meas, u_net_uv, u_left_mv, u_right_mv)
+            if reason is not None:                   # 触发任意紧急红线
+                current_step_samples.clear()         # 清空出事台阶的稳态桶，防污染拟合
+                fault_ctx["channel"] = fault_ch      # 登记出事通道
+                records.append(build_record(         # 先把出事瞬间记录进主 CSV
+                    t_elapsed, i_target, i_meas, ramp_rate, avg_ramp_rate,
+                    u_raw_uv, u_net_uv, u_left_mv, u_right_mv,
+                    f"紧急保护:{reason}"
+                ))
+                print(                               # 屏幕打印出事这一行（:7.2f 占7格留2位小数）
+                    f"{t_elapsed:7.2f} | {i_target:7.2f} | {i_meas:7.2f} | "
+                    f"{u_net_uv:9.3f} | {u_left_mv:8.3f} | {u_right_mv:8.3f} | 紧急保护!"
+                )
+                raise RuntimeError(reason)           # 立刻抛异常直奔关断！
+
+            # 4) 区分瞬态与稳态：全部存主 CSV，但只有未超软保护的稳态点进稳态池
+            is_steady = (t_now - last_step_time) >= STABLE_DELAY_S          # 调流满 0.2 s 算稳态
+            base_state = "超导态" if abs(u_net_uv) < UC_UV else "过渡区(>Uc)"  # 判断是否跨过 Uc
+            status = f"{base_state}-稳态" if is_steady else f"{base_state}-瞬态"
+
+            records.append(build_record(             # 所有点统统存进主记录表
+                t_elapsed, i_target, i_meas, ramp_rate, avg_ramp_rate,
+                u_raw_uv, u_net_uv, u_left_mv, u_right_mv,
+                status
+            ))
+
+            if is_steady and abs(u_net_uv) < U_SOFT_PROTECT_UV:  # 稳态且正常才进入稳态拟合池
+                current_step_samples.append((t_now, t_elapsed, i_meas, u_net_uv))
+
+            if should_print:                         # 仅在刚切新台阶时打印 1 行，避免刷屏
+                print(
+                    f"{t_elapsed:7.2f} | {i_target:7.2f} | {i_meas:7.2f} | "
+                    f"{u_net_uv:9.3f} | {u_left_mv:8.3f} | {u_right_mv:8.3f} | {status}"
+                )
+                should_print = False                 # 打印完立刻关闭开关，等下次升流再打开
+
+            # 5) 软保护预警：清池 + 冻结升流 + 即时复读 + 带回差恢复观察
+            if abs(u_net_uv) >= U_SOFT_PROTECT_UV:   # 带材净压达到软保护线
+                current_step_samples.clear()         # 清空本台阶稳态桶，防止尖峰污染拟合
+                print(
+                    f"[预警] t={t_elapsed:.2f}s, |U|={abs(u_net_uv):.2f} uV >= "
+                    f"{U_SOFT_PROTECT_UV} uV，冻结升流复核..."
+                )
+                confirmed = True                     # 先假设超限属实，复读回落再改为 False
+                latest_net = u_net_uv                # 记下最新净电压
+
+                # 第一阶段：原地立刻快速复读
+                for _ in range(CONSECUTIVE_LIMIT - 1):
+                    i2, raw2, net2, left2, right2 = read_measurements(hw, u0_before, fault_ctx)
+                    latest_net = net2
+                    t_re = time.perf_counter()
+                    t_re_el = t_re - t_start
+                    last_valid = {                   # 刷新末次有效数据
+                        "time_s": t_re_el, "i_set": i_target, "i_meas": i2,
+                        "u_net": net2, "u_left": left2, "u_right": right2,
+                    }
+                    dt2 = t_re - t_previous
+                    rate2 = (i2 - i_previous) / dt2 if dt2 > 0 else None
+                    i_previous = i2
+                    t_previous = t_re
+
+                    records.append(build_record(     # 复读数据如实记入主 CSV
+                        t_re_el, i_target, i2, rate2, avg_ramp_rate,
+                        raw2, net2, left2, right2,
+                        "软保护复读"
+                    ))
+
+                    ch2, reason2 = check_protection(i2, net2, left2, right2)  # 复读时照查紧急保护
+                    if reason2 is not None:
+                        fault_ctx["channel"] = ch2
+                        raise RuntimeError(f"复读期间{reason2}")
+
+                    if abs(net2) < U_SOFT_PROTECT_UV:  # 电压掉回软保护线以下，说明非连续超限
+                        confirmed = False
+                        break                        # 跳出复读小循环
+
+                if confirmed:                        # 连续复读仍超标，正式软保护停机
+                    fault_ctx["channel"] = "带材电压 (软保护)"
+                    raise RuntimeError(f"软保护复读确认超限 (|U|={abs(latest_net):.2f} uV)")
+
+                if not ALLOW_SOFT_RECOVERY:          # 保守模式：只要触发过软保护就禁止恢复
+                    fault_ctx["channel"] = "带材电压 (软保护)"
+                    raise RuntimeError("软保护触发（保守模式禁止自动恢复）")
+
+                # 第二阶段：带回差的恢复观察（先判超时，再接受连续 3 次低于回差线恢复）
+                print(
+                    f"[冻结观察] 单次超限回落，需连续 {RECOVERY_COUNT} 次低于 "
+                    f"{U_RECOVERY_UV} uV 才恢复升流（超时上限 {MAX_FREEZE_S} s）..."
+                )
+                freeze_start = time.perf_counter()   # 记下冻结观察起始时刻
+                prev_obs_t = freeze_start            # 记下上一次观察时刻，用于自适应控制观察节拍
+                recovery_streak = 0                  # 连续达标计数器归零
+
+                while True:                          # 开启冻结观察小循环（保持电流不动）
+                    obs_sleep = MONITOR_INTERVAL_S - (time.perf_counter() - prev_obs_t)  # 扣除上次读数耗时
+                    if obs_sleep > 0:                # 若上次读数不足 50 ms 才补睡，真机超 50 ms 则立刻继续查
+                        time.sleep(obs_sleep)
+                    prev_obs_t = time.perf_counter() # 刷新本轮观察起点
+
+                    i3, raw3, net3, left3, right3 = read_measurements(hw, u0_before, fault_ctx)
+                    t_obs = time.perf_counter()
+                    t_obs_el = t_obs - t_start
+                    last_valid = {                   # 刷新末次有效数据
+                        "time_s": t_obs_el, "i_set": i_target, "i_meas": i3,
+                        "u_net": net3, "u_left": left3, "u_right": right3,
+                    }
+                    dt3 = t_obs - t_previous
+                    rate3 = (i3 - i_previous) / dt3 if dt3 > 0 else None
+                    i_previous = i3
+                    t_previous = t_obs
+
+                    records.append(build_record(     # 观察期数据记入主 CSV
+                        t_obs_el, i_target, i3, rate3, avg_ramp_rate,
+                        raw3, net3, left3, right3,
+                        "软保护恢复观察"
+                    ))
+
+                    ch3, reason3 = check_protection(i3, net3, left3, right3)  # 严查紧急保护
+                    if reason3 is not None:
+                        fault_ctx["channel"] = ch3
+                        raise RuntimeError(f"冻结观察期间{reason3}")
+
+                    if abs(net3) >= U_SOFT_PROTECT_UV:  # 观察期再次冲破软保护线直接停机
+                        fault_ctx["channel"] = "带材电压 (软保护)"
+                        raise RuntimeError(f"冻结观察期间电压再次超软保护线 (|U|={abs(net3):.2f} uV)")
+
+                    if (t_obs - freeze_start) > MAX_FREEZE_S:  # 先判是否超过 1.5 秒上限，防超时误放行
+                        fault_ctx["channel"] = "带材电压 (软保护冻结超时)"
+                        raise RuntimeError(f"软保护冻结观察超过 {MAX_FREEZE_S} s 仍未稳定恢复")
+
+                    if abs(net3) < U_RECOVERY_UV:    # 低于更严格的回差线才计数
+                        recovery_streak += 1         # 连续次数加 1
+                    else:                            # 一旦反弹
+                        recovery_streak = 0          # 立刻清零重数
+
+                    if recovery_streak >= RECOVERY_COUNT:  # 连续达标满 3 次，确认彻底恢复
+                        print(f"[恢复] 连续 {RECOVERY_COUNT} 次低于 {U_RECOVERY_UV} uV，解除冻结继续升流")
+                        break                        # 跳出冻结观察小循环
+
+                # 恢复后重新开始一个完整的 0.5 秒等待和 0.2 秒稳态计时周期
+                now_after_recover = time.perf_counter()
+                last_step_time = now_after_recover
+                next_step_time = now_after_recover + STEP_INTERVAL_S
+                continue                             # 跳过本轮后面代码，直接回到主循环第 1 行
+
+            # 6) 定时分段升流：满 0.5 秒先结算本台阶稳态均值，再升下一步电流
+            if time.perf_counter() >= next_step_time:
+                finalize_current_step(i_target)      # 结算刚走完的干净台阶
+
+                if i_target >= I_MAX_A:              # 达到 280 A 软件上限则正常结束循环
+                    break
+
+                if i_target >= I_FINE_START_A or abs(u_net_uv) >= U_FINE_START_UV:  # 切细步长条件
+                    step = I_STEP_FINE_A             # 细步长
+                else:
+                    step = I_STEP_COARSE_A           # 粗步长
+
+                i_target = min(i_target + step, I_MAX_A)  # 加一步电流，min() 保证不超上限
+                fault_ctx["channel"] = "电源电流设定 (FTG)"
+                hw.set_current(i_target)             # 给电源下发新电流
+                step_now = time.perf_counter()       # 记下调流时刻
+                last_step_time = step_now            # 重置 0.2 秒瞬态计时起点
+                next_step_time = step_now + STEP_INTERVAL_S  # 预约 0.5 秒后下次升流
+                should_print = True                  # 打开打印开关，让下一轮新电流在屏幕打 1 行
+
+            # 7) 自适应巡检休眠：扣除本轮读数本身耗时，避免真机在读完表后又白睡 50 ms
+            sleep_left = MONITOR_INTERVAL_S - (time.perf_counter() - loop_start)
+            if sleep_left > 0:                       # 只有剩余时间大于 0 才休眠
+                time.sleep(sleep_left)
+
+    except KeyboardInterrupt:                        # 捕获操作员手动按 Ctrl+C 中断
+        trip_reason = "操作员手动中断 (Ctrl+C)"
+        fault_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        fault_elapsed_s = (time.perf_counter() - t_start) if t_start is not None else None
+        fault_i_set = i_target
+        fault_channel = "操作员键盘中断"
+        current_step_samples.clear()                 # 丢弃未走完的临时稳态桶
+
+    except Exception as exc:                         # 捕获所有保护触发、NaN、9.9E37 溢出、通信超时等异常
+        trip_reason = str(exc)                       # str() 把异常原因转成纯文字
+        fault_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        fault_elapsed_s = (time.perf_counter() - t_start) if t_start is not None else None
+        fault_i_set = i_target                       # 记录出事那一刻的设定电流（如 140 A）
+        fault_channel = fault_ctx["channel"]         # 查出报错瞬间正在读哪个通道
+        current_step_samples.clear()                 # 清空异常台阶稳态桶
+
+    finally:                                         # 铁律兜底区：无论正常结束还是报错，100% 会执行
+        # ---------- 第一优先级：无条件立即执行保护关断 ----------
+        if hw is not None:                           # 只要仪器对象已经创建成功，第一时间切断电源
+            hw.emergency_shutdown(trip_reason)       # 最先切电源，比一切数据处理都紧急！
+            time.sleep(0.1)                          # 等 0.1 秒让电源彻底断干净
+
+        # ---------- 第二优先级：仅正常跑完时补算最后台阶（异常台阶已清池排除） ----------
+        if trip_reason == "正常结束":
+            finalize_current_step(i_target)
+
+        # ---------- 第三优先级：测试后零电流再校准 ----------
+        if hw is not None and u0_before is not None:  # 只要仪器在线且测前校零曾经成功
+            try:                                     # 套小 try，防止断线导致后校零报错耽误存盘
+                u0_after, t0_after_str = calibrate_zero(hw, {"channel": "测后零电流校零 (Keithley 2002)"})
+                u0_drift = u0_after - u0_before      # 计算漂移量 = 测后 - 测前
+                print(f"\n测前本底：{u0_before:.3f} uV ({t0_before_str})")
+                print(f"测后本底：{u0_after:.3f} uV ({t0_after_str})")
+                print(f"本底漂移：{u0_drift:+.3f} uV")  # :+.3f 强制显示正负号
+                if abs(u0_drift) > U0_DRIFT_LIMIT_UV:  # 漂移超 0.3 uV 发警告
+                    print(f"[警告] 热电动势漂移超过 {U0_DRIFT_LIMIT_UV} uV，请注意漂移影响！")
+            except Exception as exc:
+                print(f"[提示] 测后校零未完成（已跳过）：{exc}")
+
+        # ---------- 第四优先级：解锁面板并关闭仪器连接 ----------
+        if hw is not None:
+            hw.close()
+
+        # ---------- 第五优先级：校验数据有效性，再决定是否计算 Ic 与 n 值 ----------
+        data_valid = (u0_drift is not None and abs(u0_drift) <= U0_DRIFT_LIMIT_UV)  # 漂移不超标才采信
+
+        if data_valid:                               # 数据有效才算 Ic 和 n 值
+            ic_linear = calculate_ic_linear(step_avg_currents, step_avg_voltages)
+            if ic_linear is not None:                # 只有真正跨过临界判据 Uc，才做正式幂律拟合（拒绝盲目外推）
+                fit_result = fit_power_law(step_avg_currents, step_avg_voltages)
+            else:
+                fit_result = None
+        else:                                        # 漂移过大或后校零失败时禁止输出失真结果
+            ic_linear = None
+            fit_result = None
+
+        print("\n" + "=" * 64)
+        if not data_valid:
+            print("[数据暂不采信] 本底校准失败或热电动势漂移过大，本次不输出未修正的 Ic 和 n 值")
+            print("              （原始数据与稳态数据已完整保存，可结合前后本底离线做线性漂移修正）")
+        else:
+            if ic_linear is not None:
+                print(f"线性插值临界电流 Ic_linear = {ic_linear:.2f} A (判据 Uc = {UC_UV:.1f} uV)")
+            else:
+                print("线性插值临界电流 Ic_linear = 未跨过 Uc，无法计算")
+
+            if ic_linear is None:                    # 专门区分“未跨过 Uc”与“过渡区点数不足”两种原因
+                print("幂律拟合结果 = 未达到临界判据 Uc，不输出外推拟合 Ic 与 n 值")
+            elif fit_result is not None:             # elif 是“否则如果”：已跨过 Uc 且点数 >= 3
+                ic_fit, n_val, r_sq, fit_pts, u_fit_lo, u_fit_hi = fit_result
+                print(
+                    f"幂律拟合临界电流 Ic_fit    = {ic_fit:.2f} A | "
+                    f"n 值 = {n_val:.2f} | R^2 = {r_sq:.5f}"
+                )
+                print(f"拟合电压区间: {u_fit_lo:.2f} ~ {u_fit_hi:.2f} uV (共 {fit_pts} 个稳态台阶)")
+            else:
+                print("幂律拟合结果 = 有效过渡区稳态点数不足（< 3 点），未进行拟合")
+        print("=" * 64)
+
+        if fit_result is not None:                   # 整理要写入报告 CSV 的拟合字段
+            ic_fit, n_val, r_sq, fit_pts, u_fit_lo, u_fit_hi = fit_result
+            fit_window_str = f"{u_fit_lo:.3f} ~ {u_fit_hi:.3f} uV ({fit_pts} steps)"
+        else:
+            ic_fit, n_val, r_sq = None, None, None
+            fit_window_str = "N/A"
+
+        # 整理硬件通道来源标签，写入实验报告方便日后溯源
+        current_source_tag = (
+            "Mock" if SIMULATION_MODE else
+            ("FTG_Internal" if REAL_USE_PSU_INTERNAL_CURRENT else "External_Shunt_DMM")
+        )
+        joint_monitor_tag = True if SIMULATION_MODE else REAL_ENABLE_JOINT_MONITORING
+
+        # ---------- 第六优先级：保存三份 CSV（主数据 + 稳态数据 + 实验与故障报告） ----------
+        timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M%S")  # 生成唯一时间戳防止覆盖旧文件
+        data_filename = f"ic_test_{timestamp_tag}.csv"            # 文件 1：全部高频测量数据
+        steady_filename = f"ic_test_{timestamp_tag}_steady.csv"   # 文件 2：独立稳态台阶汇总
+        info_filename = f"ic_test_{timestamp_tag}_info.csv"       # 文件 3：参数、校零与故障档案
+
+        if records:                                  # 有测量记录就保存主 CSV
+            # with open 自动打开并关闭文件；"w" 写入，newline="" 防空行，utf-8-sig 防 Excel 中文乱码
+            with open(data_filename, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)               # 创建 CSV 写入器
+                writer.writerow([                    # 写入 15 列表头
+                    "Time_s", "I_set_A", "I_meas_A", "Ramp_rate_A_s", "Average_ramp_rate_A_s",
+                    "U_raw_uV", "U_net_uV", "U_left_mV", "U_right_mV",
+                    "R_left_uOhm", "R_right_uOhm",
+                    "P_left_W", "P_right_W", "P_tape_W",
+                    "Status",
+                ])
+                writer.writerows(records)            # 批量写入所有数据行
+            print(f"\n1) 主测量数据已保存至: {data_filename} (共 {len(records)} 条记录)")
+
+        if steady_records:                           # 有稳态台阶数据就保存 _steady.csv
+            with open(steady_filename, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
+                writer.writerow([                    # 写入 8 列表头（可直接导入 Origin 画误差棒图）
+                    "Time_avg_s", "I_set_A", "I_avg_A", "I_std_A",
+                    "U_avg_uV", "U_std_uV", "Sample_count", "Average_ramp_rate_A_s",
+                ])
+                writer.writerows(steady_records)     # 批量写入所有稳态台阶
+            print(f"2) 稳态台阶数据已保存至: {steady_filename} (共 {len(steady_records)} 个台阶)")
+
+        # 实验与故障报告始终保存（哪怕刚开机通信失败也完整留档）
+        info_rows = [
+            ("Parameter", "Value"),                                                         # 两列表头
+            ("Timestamp", timestamp_tag),                                                   # 时间戳
+            ("Simulation_mode", SIMULATION_MODE),                                           # 是否仿真
+            ("Sim_fault_mode", SIM_FAULT_MODE if SIMULATION_MODE else "N/A"),               # 故障模式
+            ("PSU_conn_mode", "Mock" if SIMULATION_MODE else PSU_CONN_MODE),                # 电源连接方式
+            ("Current_source", current_source_tag),                                         # 电流回读来源
+            ("Joint_monitoring_enabled", joint_monitor_tag),                                # 是否启用左右接头监测
+            ("Data_valid", data_valid),                                                     # 数据是否可采信
+            ("Trip_reason", trip_reason),                                                   # 停机原因
+            ("Fault_time", fault_time_str),                                                 # 故障发生时刻
+            ("Fault_elapsed_s", f"{fault_elapsed_s:.3f}" if fault_elapsed_s is not None else ""),  # 故障已耗时
+            ("Fault_I_set_A", f"{fault_i_set:.3f}" if fault_i_set is not None else ""),     # 故障时设定电流
+            ("Fault_channel", fault_channel),                                               # 故障通道/仪器
+            ("Last_valid_time_s", f"{last_valid['time_s']:.3f}" if last_valid else ""),     # 末次有效时刻
+            ("Last_valid_I_set_A", f"{last_valid['i_set']:.3f}" if last_valid else ""),     # 末次有效设定电流
+            ("Last_valid_I_meas_A", f"{last_valid['i_meas']:.4f}" if last_valid else ""),   # 末次有效实测电流
+            ("Last_valid_U_net_uV", f"{last_valid['u_net']:.4f}" if last_valid else ""),    # 末次有效净电压
+            ("Last_valid_U_left_mV", f"{last_valid['u_left']:.4f}" if last_valid else ""),  # 末次有效左接头压
+            ("Last_valid_U_right_mV", f"{last_valid['u_right']:.4f}" if last_valid else ""),  # 末次有效右接头压
+            ("L2_cm", L2_CM),                                                               # 引线间距
+            ("Ec_uV_per_cm", EC_UV_PER_CM),                                                 # 临界电场判据
+            ("Uc_uV", UC_UV),                                                               # 临界电压判据
+            ("U_soft_protect_uV", U_SOFT_PROTECT_UV),                                       # 软保护阈值
+            ("U_recovery_uV", U_RECOVERY_UV),                                               # 回差恢复阈值
+            ("U_hard_trip_uV", U_HARD_TRIP_UV),                                             # 紧急保护阈值
+            ("U_left_limit_mV", U_LEFT_LIMIT_MV),                                           # 左接头上限
+            ("U_right_limit_mV", U_RIGHT_LIMIT_MV),                                         # 右接头上限
+            ("U0_drift_limit_uV", U0_DRIFT_LIMIT_UV),                                       # 零点漂移允许上限
+            ("U0_before_uV", f"{u0_before:.4f}" if u0_before is not None else ""),          # 测前零点
+            ("T0_before", t0_before_str),                                                   # 测前校零时间
+            ("U0_after_uV", f"{u0_after:.4f}" if u0_after is not None else ""),             # 测后零点
+            ("T0_after", t0_after_str),                                                     # 测后校零时间
+            ("U0_drift_uV", f"{u0_drift:+.4f}" if u0_drift is not None else ""),            # 本底漂移量
+            ("Ic_linear_A", f"{ic_linear:.3f}" if ic_linear is not None else ""),           # 线性插值 Ic
+            ("Ic_fit_A", f"{ic_fit:.3f}" if ic_fit is not None else ""),                    # 幂律拟合 Ic
+            ("n_value", f"{n_val:.3f}" if n_val is not None else ""),                       # 幂律指数 n 值
+            ("R_squared", f"{r_sq:.6f}" if r_sq is not None else ""),                       # 拟合优度 R^2
+            ("Fit_window_uV", fit_window_str),                                              # 拟合电压窗口
+        ]
+        with open(info_filename, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            writer.writerows(info_rows)
+        print(f"3) 实验与故障报告已保存至: {info_filename}")
+
+        # ---------- 第七优先级：自动绘制并保存实测 U-I 曲线（断电与 CSV 存盘后安全执行） ----------
+        if PLOT_UI_CURVE and (records or steady_records):
+            plot_filename = f"ic_test_{timestamp_tag}_UI.png"
+            try:
+                plot_ui_curve(
+                    records=records,
+                    steady_records=steady_records,
+                    png_filename=plot_filename,
+                    data_valid=data_valid,
+                    trip_reason=trip_reason,
+                    ic_linear=ic_linear,
+                    fit_result=fit_result,
+                    u0_drift=u0_drift,
+                )
+            except Exception as exc:
+                print(f"[提示] 绘制 U-I 曲线图失败（CSV 数据已完整保存）：{exc}")
+
+
+# ===================== 第 5 部分：程序启动入口 =====================
+if __name__ == "__main__":                           # 只有直接运行本文件时才启动，被别的文件 import 时不误启动
+    run_ic_test_with_quench_protection()             # 正式按下总启动按钮，开始运行全套测控流程
